@@ -179,6 +179,8 @@ def load_weights(model: nn.Module, path: Path, *, tp_rank: int = 0, tp_size: int
                 stored_shape = (tp_size, *target.shape) if name in rank_keys else tuple(target.shape)
                 if shape != stored_shape and tp_size == 1 and getattr(model, "gemm_backend", None) == "w4a8":
                     value = local_partition(model, name, source.get_tensor(name), target)
+                elif shape != stored_shape and tp_size == 1 and len(shape) == len(stored_shape) + 1 and shape[0] > 1:
+                    value = _merge_tp_partitions(name, source.get_tensor(name), stored_shape)
                 elif shape != stored_shape:
                     raise ValueError(f"{name}: expected stored shape {stored_shape}, got {shape}")
                 elif name in rank_keys:
@@ -189,3 +191,17 @@ def load_weights(model: nn.Module, path: Path, *, tp_rank: int = 0, tp_size: int
                     raise ValueError(f"{name}: expected {target.dtype}, got {value.dtype}")
                 state[name] = value
     model.load_state_dict(state, strict=True, assign=True)
+
+
+
+def _merge_tp_partitions(name, tensor, target):
+    """Rebuild a single-GPU tensor from an N-way tensor-parallel bf16 export (concat on the one split axis)."""
+    import torch
+    n, part, target = tensor.shape[0], tuple(tensor.shape[1:]), tuple(target)
+    if len(part) != len(target):
+        raise ValueError(f"{name}: rank mismatch {part} vs {target}")
+    axes = [i for i in range(len(target))
+            if part[i] * n == target[i] and all(part[j] == target[j] for j in range(len(target)) if j != i)]
+    if len(axes) != 1:
+        raise ValueError(f"{name}: cannot merge {n} partitions of {part} into {target} (axes={axes})")
+    return torch.cat(list(tensor.unbind(0)), dim=axes[0]).contiguous()
